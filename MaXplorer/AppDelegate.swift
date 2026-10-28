@@ -20,6 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApplication.shared.applicationIconImage = AppIconFactory.makeIcon()
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
+        // Runs before any browsing work: a bundle loaded from an ejectable volume
+        // dies with SIGBUS when that volume disappears, so offer to relocate first.
+        LaunchLocationGuard.presentWarningIfNeeded()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

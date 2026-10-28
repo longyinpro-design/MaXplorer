@@ -35,6 +35,7 @@ struct QuickViewWindowPresenter: NSViewRepresentable {
         private var hosting: NSHostingController<AnyView>?
         private var contentID: UUID?
         private var observers: [NSObjectProtocol] = []
+        private var workspaceObservers: [NSObjectProtocol] = []
         private var fitWork: DispatchWorkItem?
         private var updateGeneration = 0
 
@@ -107,6 +108,24 @@ struct QuickViewWindowPresenter: NSViewRepresentable {
             observers.append(center.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor [weak self] in self?.scheduleFit() }
             })
+            // A preview holds its file open. Once the volume is force-unmounted the
+            // file cannot be re-read, so the window has to close before the renderer
+            // faults on it.
+            let unmountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didUnmountNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                self?.closePreviewIfVolumeDisappeared(notification)
+            }
+            workspaceObservers.append(unmountObserver)
+        }
+
+        private func closePreviewIfVolumeDisappeared(_ notification: Notification) {
+            guard let volumeURL = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL,
+                  let content = parent.content,
+                  VolumeDisappearanceRecovery.isInside(content.url, volumeAt: volumeURL) else { return }
+            dismiss(clearSelection: true)
         }
 
         private func currentScreen() -> NSScreen? {
@@ -159,6 +178,8 @@ struct QuickViewWindowPresenter: NSViewRepresentable {
             fitWork = nil
             observers.forEach(NotificationCenter.default.removeObserver)
             observers.removeAll()
+            workspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+            workspaceObservers.removeAll()
             let window = self.window
             self.window = nil
             window?.delegate = nil

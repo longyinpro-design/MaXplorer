@@ -129,6 +129,8 @@ nonisolated func expect(_ condition: @autoclosure () -> Bool, _ message: String)
         await directoryTreeTests()
         await recentFilesTests()
         await fileInspectorTests()
+        await volumeDisappearanceTests()
+        await launchLocationGuardTests()
         print("RESULT passed=\(passed) failed=\(failed)")
         if failed != 0 || passed == 0 { exit(1) }
     }
