@@ -20,6 +20,17 @@ nonisolated enum DirectoryTreeService {
         URL(fileURLWithPath: url.standardizedFileURL.path, isDirectory: true)
     }
 
+    /// macOS marks /Volumes hidden, so skipping hidden entries hides every external disk from the
+    /// tree and makes revealing a folder on such a disk impossible. The volume container and the
+    /// volumes it holds stay visible regardless of the hidden-files preference.
+    static let volumesRoot = "/Volumes"
+
+    static func keepsHiddenEntry(parent: URL, child: URL) -> Bool {
+        let parentPath = normalized(parent).path
+        let childPath = normalized(child).path
+        return childPath == volumesRoot || parentPath == volumesRoot
+    }
+
     static func children(of url: URL, showHiddenFiles: Bool) async throws -> [DirectoryTreeNode] {
         let worker = Task.detached(priority: .userInitiated) {
             try await Self.worker.listChildren(of: url, showHiddenFiles: showHiddenFiles)
@@ -65,7 +76,8 @@ private actor DirectoryTreeListingWorker {
         }
         let urls = try FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: Array(keys),
-            options: showHiddenFiles ? [] : [.skipsHiddenFiles]
+            // Hidden entries are filtered below so the volume container survives the filter.
+            options: []
         )
         var result: [DirectoryTreeNode] = []
         for child in urls {
@@ -74,7 +86,7 @@ private actor DirectoryTreeListingWorker {
             guard values.isDirectory == true, values.isSymbolicLink != true,
                   values.isAliasFile != true else { continue }
             if !showHiddenFiles && (values.isHidden == true || child.lastPathComponent.hasPrefix(".")) {
-                continue
+                guard DirectoryTreeService.keepsHiddenEntry(parent: directory, child: child) else { continue }
             }
             result.append(DirectoryTreeNode(url: child, isExpandable: values.isPackage != true))
         }
