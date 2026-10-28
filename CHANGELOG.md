@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-10-28 — v1.12
+
+- Warn at launch when MaXplorer itself runs from an ejectable volume or a mounted disk image: unplugging that volume takes the app down with a bus error, so the alert explains why and offers to move the app to Applications in one click, with a "do not remind me again" option.
+- Recover the browser when a volume disappears instead of showing a raw filesystem error: history entries pointing at the vanished volume are dropped, folder monitoring stops, and the window falls back to the nearest folder that still exists with an explanation.
+- Close an open Quick View window when its volume is unmounted, so the in-process Quick Look renderer never touches a file that is gone.
+- Sign local development builds with a stable self-signed identity, so macOS keeps Files and Folders and removable-volume permissions across rebuilds instead of asking again after every build. Distribution builds are unchanged.
+
 ## 2026-10-24 — v1.11
 
 - Added recursive filename search for the current folder or volume, with substring and wildcard masks, live progress, cancellation, and a Search & Select command that highlights matches in the browser without changing the listing.

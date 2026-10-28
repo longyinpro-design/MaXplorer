@@ -45,7 +45,14 @@ xcodebuild -project "$repo/MaXplorer.xcodeproj" -scheme MaXplorer \
     build 2>&1 | tee "$receipt/build.log"
 test -x "$binary"
 printf '%s\n' "$bundle" | tee "$receipt/app-path.txt"
-/usr/bin/codesign --verify --strict "$bundle" 2>&1 | tee "$receipt/signature.log"
+
+# Ad-hoc signatures are derived from each build's cdhash, which makes macOS
+# treat a rebuilt app as a different app and re-ask for file access. Signing
+# every build with the stable local identity keeps earlier permissions valid.
+if [[ "${MAXPLORER_DISABLE_LOCAL_SIGNING:-0}" != "1" ]]; then
+    "$repo/scripts/local-signing.sh" sign "$bundle" 2>&1 | tee "$receipt/signature.log"
+fi
+/usr/bin/codesign --verify --strict "$bundle" 2>&1 | tee -a "$receipt/signature.log"
 
 case "$mode" in
     --build-only) exit 0 ;;

@@ -218,6 +218,7 @@ final class FileBrowserViewModel: ObservableObject {
     private var completionFlushTask: Task<Void, Never>?
     private let volumeCatalog = VolumeCatalog.shared
     private var volumeCatalogObservation: AnyCancellable?
+    private var unmountedVolumeObservation: AnyCancellable?
     private var volumeStatsRefreshTask: Task<Void, Never>?
     private var volumeStatsLoadTask: Task<Void, Never>?
     private static let completionFlushDelayMilliseconds = 400
@@ -318,6 +319,14 @@ final class FileBrowserViewModel: ObservableObject {
         self.volumeCatalogObservation = volumeCatalog.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        // An unplugged disk takes the current folder with it. Leave the path before
+        // the next listing runs, otherwise the window keeps reporting errors about
+        // a directory that can no longer exist.
+        self.unmountedVolumeObservation = volumeCatalog.$lastUnmountedVolumeURL
+            .compactMap { $0 }
+            .sink { [weak self] volumeURL in
+                self?.handleUnmountedVolume(volumeURL)
+            }
         startVolumeStatsRefreshLoop()
 
         // Defer the initial load to the next main-actor tick. Calling reload()
@@ -886,6 +895,33 @@ final class FileBrowserViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// A disk was unplugged. Every path under its mount point is now invalid, and
+    /// any further work there only produces errors (or, with mapped files still
+    /// open, a crash the process cannot catch), so history is pruned and the window
+    /// moves to the nearest directory that still exists.
+    private func handleUnmountedVolume(_ volumeURL: URL) {
+        let vanished = volumeURL.standardizedFileURL
+        backStack.removeAll { VolumeDisappearanceRecovery.isInside($0, volumeAt: vanished) }
+        forwardStack.removeAll { VolumeDisappearanceRecovery.isInside($0, volumeAt: vanished) }
+        pendingCompletedURLs.removeAll { VolumeDisappearanceRecovery.isInside($0, volumeAt: vanished) }
+        pendingCompletedURLSet = Set(pendingCompletedURLs)
+
+        guard VolumeDisappearanceRecovery.isInside(currentURL, volumeAt: vanished) else { return }
+
+        stopMonitoringCurrentFolder()
+        monitorReloadTask?.cancel()
+        monitorReloadTask = nil
+        volumeStatsLoadTask?.cancel()
+        let destination = VolumeDisappearanceRecovery.recoveryDirectory(
+            for: currentURL,
+            fallback: FileManager.default.homeDirectoryForCurrentUser
+        )
+        let volumeName = vanished.lastPathComponent
+        navigate(to: destination, recordHistory: false)
+        // navigate() reloads, which clears the message, so this has to come last.
+        errorMessage = "「\(volumeName)」已断开连接，已回到最近的可用位置。"
     }
 
     func navigate(to url: URL, recordHistory: Bool = true) {

@@ -66,7 +66,9 @@ if [[ -f "$repo/MaXplorer/Services/SafeFileOperations.swift" ]]; then
         "$repo/MaXplorer/ViewModels/FileUndoJournal.swift"
         "$repo/MaXplorer/Models/FinderTag.swift"
         "$repo/MaXplorer/Models/QuickViewContent.swift"
-        "$repo/MaXplorer/Models/PreviewWindowPlacement.swift")
+        "$repo/MaXplorer/Models/PreviewWindowPlacement.swift"
+        "$repo/MaXplorer/Support/LaunchLocationGuard.swift"
+        "$repo/MaXplorer/Support/VolumeDisappearanceRecovery.swift")
 fi
 optimization=(-Onone)
 if [[ "${MAXPLORER_TEST_OPTIMIZED:-0}" == "1" ]]; then optimization=(-O); fi

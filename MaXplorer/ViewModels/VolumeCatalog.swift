@@ -23,6 +23,11 @@ final class VolumeCatalog: ObservableObject {
 
     @Published private(set) var mountedVolumes: [MountedVolume] = []
 
+    /// The volume the system just force-removed. Published immediately, before the
+    /// coalesced refresh, so owners of open paths can leave the doomed directory
+    /// while the answer is still about this unmount and not a later one.
+    @Published private(set) var lastUnmountedVolumeURL: URL?
+
     private var refreshTask: Task<Void, Never>?
     private var pendingRefreshTask: Task<Void, Never>?
 
@@ -30,7 +35,6 @@ final class VolumeCatalog: ObservableObject {
         let center = NSWorkspace.shared.notificationCenter
         let names: [NSNotification.Name] = [
             NSWorkspace.didMountNotification,
-            NSWorkspace.didUnmountNotification,
             NSWorkspace.didRenameVolumeNotification
         ]
 
@@ -43,6 +47,22 @@ final class VolumeCatalog: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.scheduleRefresh()
                 }
+            }
+        }
+
+        // Unmount is observed apart from the rest: a browsing window has to know
+        // which volume just vanished before the coalesced refresh runs, otherwise
+        // it keeps listing a directory whose backing device is already gone.
+        center.addObserver(
+            forName: NSWorkspace.didUnmountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let volumeURL = notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.lastUnmountedVolumeURL = volumeURL
+                self.scheduleRefresh()
             }
         }
 
