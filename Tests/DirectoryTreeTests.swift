@@ -44,6 +44,47 @@ extension FileOperationTests {
             let hidden = try await DirectoryTreeService.children(of: dir, showHiddenFiles: true)
             try treeExpect(hidden.count == 3 && hidden.contains { $0.name == ".hidden" }, "hidden directory absent")
         }
+        await test("directory tree keeps hidden volumes visible") { dir in
+            try treeExpect(DirectoryTreeService.keepsHiddenEntry(
+                parent: URL(fileURLWithPath: "/", isDirectory: true),
+                child: URL(fileURLWithPath: "/Volumes", isDirectory: true)), "the volume container is dropped as hidden")
+            try treeExpect(DirectoryTreeService.keepsHiddenEntry(
+                parent: URL(fileURLWithPath: "/Volumes", isDirectory: true),
+                child: URL(fileURLWithPath: "/Volumes/disk", isDirectory: true)), "a volume is dropped as hidden")
+            try treeExpect(!DirectoryTreeService.keepsHiddenEntry(
+                parent: URL(fileURLWithPath: "/", isDirectory: true),
+                child: URL(fileURLWithPath: "/private", isDirectory: true)), "an unrelated hidden directory is kept")
+            try treeExpect(!DirectoryTreeService.keepsHiddenEntry(parent: dir, child: directory(dir, ".hidden")),
+                           "an unrelated hidden fixture is kept")
+
+            let root = URL(fileURLWithPath: "/", isDirectory: true)
+            let children = try await DirectoryTreeService.children(of: root, showHiddenFiles: false)
+            try treeExpect(children.contains { $0.name == "Volumes" }, "the hidden volume container is missing from the tree")
+
+            let volumesRoot = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+            let mounted = (try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? []
+            guard !mounted.isEmpty else { return }
+            let listed = try await DirectoryTreeService.children(of: volumesRoot, showHiddenFiles: false).map(\.name)
+            try treeExpect(!listed.isEmpty, "no mounted volume is listed")
+            try treeExpect(!listed.contains { $0.hasPrefix(".") }, "hidden entries leak into the volume list")
+        }
+        await test("directory tree reveals a folder on a mounted volume") { _ in
+            let volumesRoot = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+            let mounted = (try? FileManager.default.contentsOfDirectory(atPath: "/Volumes")) ?? []
+            guard let name = mounted.sorted().first(where: { candidate in
+                let url = volumesRoot.appendingPathComponent(candidate, isDirectory: true)
+                return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey]))
+                    .map { $0.isSymbolicLink != true && $0.isDirectory == true } ?? false
+            }) else { return }
+            let target = volumesRoot.appendingPathComponent(name, isDirectory: true)
+            let model = DirectoryTreeModel(roots: [
+                FileManager.default.homeDirectoryForCurrentUser,
+                URL(fileURLWithPath: "/", isDirectory: true)
+            ])
+            let revealed = await model.reveal(target, showHiddenFiles: false)
+            try treeExpect(revealed, "reveal failed for a folder on a mounted volume")
+            try treeExpect(model.isExpanded(volumesRoot), "the volume container was not expanded")
+        }
         await test("directory tree packages are leaves and links aliases never recurse") { dir in
             let actual = try directory(dir, "actual")
             let package = try directory(dir, "Fixture.app")
