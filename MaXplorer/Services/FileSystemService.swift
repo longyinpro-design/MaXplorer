@@ -105,70 +105,56 @@ struct LocalFileSystemService: FileSystemService {
         .isPackageKey
     ]
 
-    func listDirectory(
+    @concurrent func listDirectory(
         at url: URL,
         showHiddenFiles: Bool,
         options: DirectoryListingOptions,
         onPartial: (@Sendable ([FileItem]) async -> Void)?
     ) async throws -> [FileItem] {
-        let resourceKeys = keys
-        let keySet = Set(resourceKeys)
-        return try await Task.detached(priority: .userInitiated) {
-            let enumerationOptions: FileManager.DirectoryEnumerationOptions = showHiddenFiles ? [] : [.skipsHiddenFiles]
-            let urls = try FileManager.default.contentsOfDirectory(
-                at: url,
-                includingPropertiesForKeys: resourceKeys,
-                options: enumerationOptions
-            )
+        try Task.checkCancellation()
+        let resourceKeys = Set(keys)
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: keys,
+            options: showHiddenFiles ? [] : [.skipsHiddenFiles]
+        )
 
-            // Build items off the main actor with bounded concurrency. FileItem
-            // construction is nonisolated, so no per-file hop to the main actor,
-            // and at most `maxConcurrency` file-metadata reads run at once to
-            // avoid thread explosion on large folders.
-            let maxConcurrency = 6
-            let batchSize = 512
-            let batchInterval: UInt64 = 120_000_000
-            var items: [FileItem] = []
-            var batch: [FileItem] = []
-            items.reserveCapacity(urls.count)
-            if onPartial != nil {
-                batch.reserveCapacity(batchSize)
-            }
-            var batchStart = DispatchTime.now().uptimeNanoseconds
-
-            try await withThrowingTaskGroup(of: FileItem.self) { group in
-                var nextIndex = 0
-                let primeCount = min(maxConcurrency, urls.count)
-                while nextIndex < primeCount {
-                    let itemURL = urls[nextIndex]
-                    group.addTask { try Self.makeFileItem(for: itemURL, resourceKeys: keySet, options: options) }
-                    nextIndex += 1
-                }
-
-                while let item = try await group.next() {
-                    items.append(item)
-                    if onPartial != nil {
-                        batch.append(item)
-                        let now = DispatchTime.now().uptimeNanoseconds
-                        if batch.count >= batchSize
-                            || (batch.count >= 32 && now - batchStart >= batchInterval) {
-                            await onPartial?(batch)
-                            batch.removeAll(keepingCapacity: true)
-                            batchStart = DispatchTime.now().uptimeNanoseconds
-                        }
-                    }
-                    if nextIndex < urls.count {
-                        let itemURL = urls[nextIndex]
-                        group.addTask { try Self.makeFileItem(for: itemURL, resourceKeys: keySet, options: options) }
-                        nextIndex += 1
+        // Amortize task scheduling across a small group of entries. Six workers
+        // still overlap slow metadata reads, and each stops between files.
+        let chunkSize = 16
+        var items: [FileItem] = []
+        items.reserveCapacity(urls.count)
+        var published = 0
+        var lastPublish = ContinuousClock.now
+        try await withThrowingTaskGroup(of: [FileItem].self) { group in
+            var next = 0
+            func enqueueChunk() {
+                let end = min(next + chunkSize, urls.count)
+                let chunk = urls[next..<end]
+                next = end
+                group.addTask {
+                    try chunk.map { itemURL in
+                        try Task.checkCancellation()
+                        return try Self.makeFileItem(for: itemURL, resourceKeys: resourceKeys, options: options)
                     }
                 }
             }
-
-            // Display order is applied by the browser (FileSorter), so the
-            // listing is returned unsorted rather than sorting it twice.
-            return items
-        }.value
+            for _ in 0..<6 where next < urls.count { enqueueChunk() }
+            while let chunk = try await group.next() {
+                try Task.checkCancellation()
+                items.append(contentsOf: chunk)
+                let pending = items.count - published
+                if let onPartial, items.count < urls.count,
+                   (published == 0 && pending >= 32) || pending >= 512
+                    || (pending >= 32 && lastPublish.duration(to: .now) >= .milliseconds(120)) {
+                    await onPartial(Array(items[published...]))
+                    published = items.count
+                    lastPublish = .now
+                }
+                if next < urls.count { enqueueChunk() }
+            }
+        }
+        try Task.checkCancellation()
+        return items
     }
 
     func fileItem(at url: URL, options: DirectoryListingOptions) async throws -> FileItem {

@@ -39,9 +39,7 @@ final class FileBrowserViewModel: ObservableObject {
 
     @Published private(set) var currentURL: URL
     @Published private(set) var items: [FileItem] = [] {
-        didSet {
-            scheduleDisplayUpdate()
-        }
+        didSet { cachedSelectedItems = nil }
     }
     /// `items` sorted and filtered for display. Kept as stored state and rebuilt
     /// off the main actor only when the items, sort, or filter change, because
@@ -132,7 +130,10 @@ final class FileBrowserViewModel: ObservableObject {
     @Published private(set) var searchErrorMessage: String?
     @Published private(set) var searchScopeRoot: URL?
     let searchFocusProxy = FilterFocusProxy()
-    @Published var selectedItemIDs: Set<FileItem.ID> = []
+    @Published var selectedItemIDs: Set<FileItem.ID> = [] {
+        didSet { cachedSelectedItems = nil }
+    }
+    private var cachedSelectedItems: [FileItem]?
     @Published var sortOrder = FileSortDescriptor.fallback.comparators {
         didSet {
             guard sortOrder != oldValue else { return }
@@ -147,6 +148,7 @@ final class FileBrowserViewModel: ObservableObject {
     @Published var quickViewContent: QuickViewContent?
     @Published var showHiddenFiles = false {
         didSet {
+            guard showHiddenFiles != oldValue else { return }
             reload()
         }
     }
@@ -183,6 +185,7 @@ final class FileBrowserViewModel: ObservableObject {
     private let networkBrowser = NetworkBrowserService()
     private var backStack: [URL] = []
     private var forwardStack: [URL] = []
+    private var loadTask: Task<Void, Never>?
     private var loadGeneration = 0
     private var selectionAnchorID: FileItem.ID?
     private var destinationBeforeAuxiliaryDetail: DetailDestination = .files
@@ -211,8 +214,6 @@ final class FileBrowserViewModel: ObservableObject {
     private var pendingArchiveExtraction: PendingArchiveExtraction?
     private var didScanRecoveryResidues = false
     private var isAwaitingLoadDisplay = false
-    private var progressiveLoadItems: [FileItem] = []
-    private var lastProgressiveDisplayUptime: UInt64 = 0
     private var pendingCompletedURLs: [URL] = []
     private var pendingCompletedURLSet: Set<URL> = []
     private var completionFlushTask: Task<Void, Never>?
@@ -223,7 +224,6 @@ final class FileBrowserViewModel: ObservableObject {
     private var volumeStatsLoadTask: Task<Void, Never>?
     private static let completionFlushDelayMilliseconds = 400
     private static let maximumIncrementalRefreshCount = 400
-    private static let progressiveDisplayIntervalNanoseconds: UInt64 = 200_000_000
 
     private struct ConflictSession {
         nonisolated enum Operation: Sendable {
@@ -334,12 +334,13 @@ final class FileBrowserViewModel: ObservableObject {
         // while SwiftUI is still instantiating this @StateObject during a view
         // update, which triggers "Publishing changes from within view updates".
         Task { @MainActor [weak self] in
-            self?.startMonitoringCurrentFolder()
-            self?.reload()
+            guard let self, self.loadGeneration == 0 else { return }
+            self.reload()
         }
     }
 
     deinit {
+        loadTask?.cancel()
         monitorReloadTask?.cancel()
         folderMonitor?.cancel()
         completionFlushTask?.cancel()
@@ -384,6 +385,14 @@ final class FileBrowserViewModel: ObservableObject {
         isAwaitingLoadDisplay = false
     }
 
+    private var displayOptions: FileDisplayOptions {
+        FileDisplayOptions(
+            descriptor: FileSortDescriptor(sortOrder) ?? FolderSortStore.shared.defaultSort,
+            query: filterText.trimmingCharacters(in: .whitespacesAndNewlines),
+            showAliases: showAliases, grouping: groupingMode
+        )
+    }
+
     /// Rebuilds the displayed rows without blocking the main actor. Every input
     /// change bumps `displayGeneration` so only the newest result is applied;
     /// filter typing waits briefly so keystrokes are not each sorted and
@@ -392,10 +401,7 @@ final class FileBrowserViewModel: ObservableObject {
         displayGeneration += 1
         let generation = displayGeneration
         let itemsSnapshot = items
-        let descriptor = FileSortDescriptor(sortOrder) ?? FolderSortStore.shared.defaultSort
-        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let showAliases = showAliases
-        let grouping = groupingMode
+        let options = displayOptions
 
         displayTask?.cancel()
         displayTask = Task { [weak self] in
@@ -405,22 +411,15 @@ final class FileBrowserViewModel: ObservableObject {
                 }
             }
 
-            let sections = await Task.detached(priority: .userInitiated) {
-                let sorted = FileDisplayPipeline.displayedItems(
-                    from: itemsSnapshot,
-                    descriptor: descriptor,
-                    query: query,
-                    showAliases: showAliases
-                )
-                return FileBrowserPresentation.sections(from: sorted, grouping: grouping)
-            }.value
+            guard !Task.isCancelled else { return }
+            let (sections, displayed) = await options.arrange(itemsSnapshot)
 
             guard let self, generation == self.displayGeneration else {
                 return
             }
 
             self.displaySections = sections
-            self.displayedItems = FileBrowserPresentation.flattenedItems(in: sections)
+            self.displayedItems = displayed
             if self.isAwaitingLoadDisplay {
                 self.isAwaitingLoadDisplay = false
                 self.isLoading = false
@@ -429,11 +428,23 @@ final class FileBrowserViewModel: ObservableObject {
     }
 
     var selectedItem: FileItem? {
-        items.first { selectedItemIDs.contains($0.id) }
+        selectedItems.first
     }
 
     var selectedItems: [FileItem] {
-        items.filter { selectedItemIDs.contains($0.id) }
+        guard !selectedItemIDs.isEmpty else { return [] }
+        if let cachedSelectedItems { return cachedSelectedItems }
+        // Menu commands and the status bar share this snapshot. Preserve listing
+        // order when several rows are selected.
+        let ids = selectedItemIDs
+        let selection: [FileItem]
+        if ids.count == 1, let id = ids.first {
+            selection = items.first { $0.id == id }.map { [$0] } ?? []
+        } else {
+            selection = items.filter { ids.contains($0.id) }
+        }
+        cachedSelectedItems = selection
+        return selection
     }
 
     var selectedFileSize: Int64? {
@@ -566,13 +577,7 @@ final class FileBrowserViewModel: ObservableObject {
     }
 
     func reload() {
-        if isSearchActive {
-            scheduleSearch()
-            return
-        }
-
-        invalidatePendingDisplayUpdate()
-        Task { await self.reload(selecting: nil) }
+        reload(selecting: nil)
     }
 
     func focusFilterField() {
@@ -588,7 +593,8 @@ final class FileBrowserViewModel: ObservableObject {
     func beginSearch(scopeRoot: URL, query: String = "") {
         guard scopeRoot.isFileURL else { return }
 
-        invalidatePendingDisplayUpdate()
+        loadTask?.cancel()
+        loadTask = nil
         loadGeneration += 1
         stopMonitoringCurrentFolder()
         backStack.removeAll()
@@ -600,6 +606,7 @@ final class FileBrowserViewModel: ObservableObject {
         pathText = scopeRoot.path
         detailDestination = .files
         filterText = ""
+        invalidatePendingDisplayUpdate()
         selectedItemIDs = []
         selectionAnchorID = nil
         items = []
@@ -678,6 +685,7 @@ final class FileBrowserViewModel: ObservableObject {
 
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hasSearchCriteria else {
+            invalidatePendingDisplayUpdate()
             items = []
             displayedItems = []
             displaySections = []
@@ -730,6 +738,7 @@ final class FileBrowserViewModel: ObservableObject {
                 switch event {
                 case .batch(let batch):
                     items.append(contentsOf: batch)
+                    scheduleDisplayUpdate()
                 case .progress(let progress):
                     searchScannedCount = progress.scannedCount
                     searchSkippedCount = progress.skippedCount
@@ -784,7 +793,7 @@ final class FileBrowserViewModel: ObservableObject {
         reload()
     }
 
-    private func reload(selecting itemID: FileItem.ID?) async {
+    private func reload(selecting itemID: FileItem.ID?) {
         if isSearchActive {
             scheduleSearch(selecting: itemID)
             return
@@ -795,78 +804,99 @@ final class FileBrowserViewModel: ObservableObject {
         let showHiddenFiles = showHiddenFiles
         let fileSystem = fileSystem
         let listingOptions = listingOptions
-        let isRemoteVolume = target != Self.networkRootURL && isOnRemoteMountedVolume(target)
-        loadsTagColors = target.isFileURL && !isRemoteVolume
+        loadTask?.cancel()
+        let knownLocal = volumeCatalog.isLocalVolume(containing: target)
+        let needsMonitor = folderMonitor == nil
         loadGeneration += 1
         let generation = loadGeneration
-        progressiveLoadItems.removeAll(keepingCapacity: true)
-        lastProgressiveDisplayUptime = 0
+        let order = displayOptions
         isLoading = true
         isCurrentDirectoryWritable = false
         errorMessage = nil
         refreshVolumeStats()
-        Task {
+        let isNetworkRoot = target == Self.networkRootURL
+        loadTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
+                try Task.checkCancellation()
                 let loadedItems: [FileItem]
-                if target == Self.networkRootURL {
-                    loadedItems = await networkItems()
+                let allowsTagLoading: Bool
+                if isNetworkRoot {
+                    allowsTagLoading = false
+                    loadedItems = await self?.networkItems() ?? []
                 } else {
-                    let initialOptions = isRemoteVolume ? DirectoryListingOptions() : listingOptions
+                    let remote = knownLocal.map { !$0 } ?? Self.probeRemoteVolume(target)
+                    allowsTagLoading = !remote
+                    if needsMonitor && !remote {
+                        self?.startFolderMonitor(for: target, generation: generation)
+                    }
+                    let progress = DirectoryListingProgress()
                     loadedItems = try await fileSystem.listDirectory(
-                        at: target,
-                        showHiddenFiles: showHiddenFiles,
-                        options: initialOptions,
-                        onPartial: { batch in
-                            await self.receiveProgressiveBatch(batch, generation: generation)
-                        }
-                    )
+                        at: target, showHiddenFiles: showHiddenFiles,
+                        options: remote ? DirectoryListingOptions() : listingOptions
+                    ) { [weak self] batch in
+                        guard let partial = await progress.append(batch) else { return }
+                        await self?.showPartial(partial, allowsTagLoading: !remote, generation: generation)
+                    }
                 }
 
-                guard generation == loadGeneration else {
-                    return
-                }
-
-                let writable = await Task.detached(priority: .utility) {
-                    target.isFileURL && FileManager.default.isWritableFile(atPath: target.path)
-                }.value
-                guard generation == loadGeneration else { return }
-                isCurrentDirectoryWritable = writable
-                progressiveLoadItems.removeAll(keepingCapacity: false)
-                isAwaitingLoadDisplay = true
-                applyLoadedItems(loadedItems, selecting: itemID)
+                try Task.checkCancellation()
+                let presentation = await order.arrange(loadedItems)
+                try Task.checkCancellation()
+                await self?.finishListing(
+                    loadedItems, presentation: presentation, order: order,
+                    selecting: itemID, allowsTagLoading: allowsTagLoading, generation: generation
+                )
+                try Task.checkCancellation()
+                let writable = target.isFileURL && FileManager.default.isWritableFile(atPath: target.path)
+                await self?.setDirectoryWritable(writable, generation: generation)
             } catch {
-                guard generation == loadGeneration else {
-                    return
-                }
-
-                progressiveLoadItems.removeAll(keepingCapacity: false)
-                items = []
-                isAwaitingLoadDisplay = false
-                displayedItems = []
-                displaySections = []
-                selectedItemIDs = []
-                selectionAnchorID = nil
-                isLoading = false
-                errorMessage = error.localizedDescription
+                guard !Task.isCancelled else { return }
+                await self?.failListing(error, generation: generation)
             }
         }
     }
 
-    /// Applies an intermediate listing batch without waiting for enumeration to
-    /// finish. Updates are throttled because each one re-sorts the accumulated
-    /// rows off the main actor.
-    private func receiveProgressiveBatch(_ batch: [FileItem], generation: Int) {
+    private func finishListing(
+        _ loadedItems: [FileItem], presentation: (sections: [FilePresentationSection], rows: [FileItem]),
+        order: FileDisplayOptions, selecting itemID: FileItem.ID?, allowsTagLoading: Bool, generation: Int
+    ) {
         guard generation == loadGeneration else { return }
-        progressiveLoadItems.append(contentsOf: batch)
-
-        let now = DispatchTime.now().uptimeNanoseconds
-        if lastProgressiveDisplayUptime != 0,
-           now - lastProgressiveDisplayUptime < Self.progressiveDisplayIntervalNanoseconds {
-            return
+        invalidatePendingDisplayUpdate()
+        if loadsTagColors != allowsTagLoading { loadsTagColors = allowsTagLoading }
+        applyLoadedItems(loadedItems, selecting: itemID)
+        if order == displayOptions {
+            displaySections = presentation.sections
+            displayedItems = presentation.rows
+            isLoading = false
+        } else {
+            // The user changed the sort or filter during the filesystem read.
+            isAwaitingLoadDisplay = true
+            scheduleDisplayUpdate()
         }
+    }
 
-        lastProgressiveDisplayUptime = now
-        items = progressiveLoadItems
+    private func setDirectoryWritable(_ writable: Bool, generation: Int) {
+        guard generation == loadGeneration, isCurrentDirectoryWritable != writable else { return }
+        isCurrentDirectoryWritable = writable
+    }
+
+    private func failListing(_ error: Error, generation: Int) {
+        guard generation == loadGeneration else { return }
+        invalidatePendingDisplayUpdate()
+        items = []
+        displayedItems = []
+        displaySections = []
+        selectedItemIDs = []
+        selectionAnchorID = nil
+        isLoading = false
+        errorMessage = error.localizedDescription
+    }
+
+    private func showPartial(_ partial: [FileItem], allowsTagLoading: Bool, generation: Int) {
+        guard generation == loadGeneration else { return }
+        if loadsTagColors != allowsTagLoading { loadsTagColors = allowsTagLoading }
+        items = partial
+        scheduleDisplayUpdate()
     }
 
     /// Queries capacity off the main actor so SMB or busy disks cannot stall a
@@ -879,7 +909,7 @@ final class FileBrowserViewModel: ObservableObject {
                 VolumeCapacityReader.stats(for: target)
             }.value
             guard !Task.isCancelled, let self, self.currentURL == target else { return }
-            self.volumeStats = stats
+            if self.volumeStats != stats { self.volumeStats = stats }
         }
     }
 
@@ -944,7 +974,13 @@ final class FileBrowserViewModel: ObservableObject {
         pathText = url == Self.networkRootURL ? "网络" : url.path
         filterText = ""
         reapplyRememberedSort()
-        startMonitoringCurrentFolder()
+        stopMonitoringCurrentFolder()
+        loadsTagColors = false
+        selectedItemIDs = []
+        selectionAnchorID = nil
+        items = []
+        displayedItems = []
+        displaySections = []
         reload()
     }
 
@@ -962,47 +998,53 @@ final class FileBrowserViewModel: ObservableObject {
         isReadmePresented = true
     }
 
-    private func startMonitoringCurrentFolder() {
-        stopMonitoringCurrentFolder()
-        guard !isSearchActive else { return }
-        guard currentURL.isFileURL else { return }
-
-        // DispatchSource directory events are reliable for local filesystems,
-        // but SMB writes can produce reload storms while a queued copy is active.
-        guard !isOnRemoteMountedVolume(currentURL) else { return }
-
-        let descriptor = open(currentURL.path, O_EVTONLY)
+    /// Arm the watcher before enumeration without waiting for a SwiftUI layout.
+    private nonisolated func startFolderMonitor(for target: URL, generation: Int) {
+        let descriptor = open(target.path, O_EVTONLY)
         guard descriptor >= 0 else { return }
-
-        let monitoredURL = currentURL.standardizedFileURL
+        let monitoredURL = target.standardizedFileURL
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: descriptor,
             eventMask: [.write, .delete, .rename, .attrib, .extend],
             queue: .main
         )
         source.setEventHandler { [weak self, weak source] in
-            guard let self, self.currentURL.standardizedFileURL == monitoredURL else { return }
-            let event = source?.data ?? []
-            // While a transfer writes into this folder, its completion batches
-            // keep the rows current. Wait for the folder to go quiet before
-            // paying for a full enumeration again.
-            let debounceMilliseconds = self.hasActiveTransfer(into: self.currentURL) ? 1200 : 300
-            self.monitorReloadTask?.cancel()
-            self.monitorReloadTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
-                guard !Task.isCancelled, let self else { return }
-                if event.contains(.delete) || event.contains(.rename) {
-                    self.startMonitoringCurrentFolder()
-                }
-                await self.reload(selecting: nil)
+            MainActor.assumeIsolated {
+                guard let self, let source, source === self.folderMonitor,
+                      self.currentURL.standardizedFileURL == monitoredURL else { return }
+                self.handleFolderEvent(source.data)
             }
         }
         source.setCancelHandler {
             close(descriptor)
         }
 
-        folderMonitor = source
+        // Enqueue ownership before resuming, so main-queue events cannot
+        // overtake adoption. A superseded load still closes its descriptor.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.loadGeneration == generation else {
+                source.cancel()
+                return
+            }
+            self.folderMonitor = source
+        }
         source.resume()
+    }
+
+    private func handleFolderEvent(_ event: DispatchSource.FileSystemEvent) {
+        // While a transfer writes into this folder, its completion batches
+        // keep the rows current. Wait for the folder to go quiet before
+        // paying for a full enumeration again.
+        let debounceMilliseconds = hasActiveTransfer(into: currentURL) ? 1200 : 300
+        monitorReloadTask?.cancel()
+        monitorReloadTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
+            guard !Task.isCancelled, let self else { return }
+            if event.contains(.delete) || event.contains(.rename) {
+                self.stopMonitoringCurrentFolder()
+            }
+            self.reload(selecting: nil)
+        }
     }
 
     private func stopMonitoringCurrentFolder() {
@@ -1260,7 +1302,7 @@ final class FileBrowserViewModel: ObservableObject {
             let target = try await withTaskCancellationHandler {
                 try await worker.value
             } onCancel: { worker.cancel() }
-            if currentURL == directory { await reload(selecting: target) }
+            if currentURL == directory { reload(selecting: target) }
         } catch is CancellationError {
         } catch {
             errorMessage = error.localizedDescription
@@ -1453,7 +1495,7 @@ final class FileBrowserViewModel: ObservableObject {
                 )
             }
 
-            await self.reload(selecting: nil)
+            self.reload(selecting: nil)
 
             if !outcome.failures.isEmpty {
                 self.errorMessage = outcome.failures.joined(separator: "\n")
@@ -1479,10 +1521,10 @@ final class FileBrowserViewModel: ObservableObject {
             switch outcome {
             case .completed:
                 undoJournal.remove(id: entry.id)
-                await reload(selecting: nil)
+                reload(selecting: nil)
             case .partial(let remaining, let failures):
                 undoJournal.replace(remaining)
-                await reload(selecting: nil)
+                reload(selecting: nil)
                 errorMessage = failures.joined(separator: "\n")
             }
         } catch {
@@ -1771,7 +1813,7 @@ final class FileBrowserViewModel: ObservableObject {
                 await Task.detached { ArchiveService.removeStaging(pending.staging) }.value
                 guard let self, generation == self.archiveOperationGeneration else { return }
                 self.isArchiveOperationPresented = false
-                await self.reload(selecting: nil)
+                self.reload(selecting: nil)
             } catch is CancellationError {
                 await Task.detached { ArchiveService.removeStaging(pending.staging) }.value
                 guard let self, generation == self.archiveOperationGeneration else { return }
@@ -1847,7 +1889,7 @@ final class FileBrowserViewModel: ObservableObject {
                 await Task.detached { ArchiveService.removeStaging(prepared.staging) }.value
                 guard let self, generation == self.archiveOperationGeneration else { return }
                 self.isArchiveOperationPresented = false
-                await self.reload(selecting: prepared.destination)
+                self.reload(selecting: prepared.destination)
             } catch is CancellationError {
                 await Task.detached { ArchiveService.removeStaging(prepared.staging) }.value
                 guard let self, generation == self.archiveOperationGeneration else { return }
@@ -1899,7 +1941,7 @@ final class FileBrowserViewModel: ObservableObject {
                     staging = nil
                     guard generation == self.archiveOperationGeneration else { return }
                     self.isArchiveOperationPresented = false
-                    await self.reload(selecting: nil)
+                    self.reload(selecting: nil)
                 } else {
                     let approvals = try await ArchiveService.captureConflictApprovals(items: conflicts, in: destination)
                     try Task.checkCancellation()
@@ -2019,7 +2061,7 @@ final class FileBrowserViewModel: ObservableObject {
     func createFolder() async {
         do {
             let createdURL = try await fileSystem.createFolder(named: "新建文件夹", in: currentURL)
-            await reload(selecting: createdURL)
+            reload(selecting: createdURL)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -2036,7 +2078,7 @@ final class FileBrowserViewModel: ObservableObject {
             if renamedURL != sourceURL {
                 recordUndoRename(from: sourceURL, to: renamedURL)
             }
-            await reload(selecting: renamedURL)
+            reload(selecting: renamedURL)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -2495,7 +2537,7 @@ final class FileBrowserViewModel: ObservableObject {
     }
 
     func isCut(_ item: FileItem) -> Bool {
-        cutItemURLs.contains(item.url.standardizedFileURL)
+        !cutItemURLs.isEmpty && cutItemURLs.contains(item.url.standardizedFileURL)
     }
 
     var canSelectAll: Bool { !displayedItems.isEmpty }
@@ -2614,6 +2656,10 @@ final class FileBrowserViewModel: ObservableObject {
             return !isLocal
         }
 
+        return Self.probeRemoteVolume(url)
+    }
+
+    nonisolated private static func probeRemoteVolume(_ url: URL) -> Bool {
         let values = try? url.resourceValues(forKeys: [.volumeURLKey, .volumeIsLocalKey])
         if let isLocal = values?.volumeIsLocal {
             return !isLocal
@@ -2628,8 +2674,12 @@ final class FileBrowserViewModel: ObservableObject {
     }
 
     private func applyLoadedItems(_ loadedItems: [FileItem], selecting itemID: FileItem.ID?) {
-        let loadedIDs = Set(loadedItems.map(\.id))
         items = loadedItems
+        guard itemID != nil || !selectedItemIDs.isEmpty else {
+            selectionAnchorID = nil
+            return
+        }
+        let loadedIDs = Set(loadedItems.map(\.id))
         if let itemID, loadedIDs.contains(itemID) {
             selectedItemIDs = [itemID]
             selectionAnchorID = itemID
@@ -2695,7 +2745,7 @@ final class FileBrowserViewModel: ObservableObject {
         let options = isOnRemoteMountedVolume(target) ? DirectoryListingOptions() : listingOptions
 
         guard completedURLs.count <= Self.maximumIncrementalRefreshCount else {
-            await reload(selecting: completedURLs.last)
+            reload(selecting: completedURLs.last)
             return
         }
 
@@ -2722,6 +2772,7 @@ final class FileBrowserViewModel: ObservableObject {
             merged.removeAll { fetchedIDs.contains($0.id) }
             merged.append(contentsOf: fetched)
             items = merged
+            scheduleDisplayUpdate()
 
             if let lastURL = completedURLs.last,
                let lastItem = fetched.first(where: { $0.url.standardizedFileURL == lastURL }) {
@@ -2732,7 +2783,7 @@ final class FileBrowserViewModel: ObservableObject {
             guard currentURL.standardizedFileURL == targetDirectory else {
                 return
             }
-            await reload(selecting: nil)
+            reload(selecting: nil)
         }
     }
 

@@ -106,6 +106,29 @@ nonisolated func expect(_ condition: @autoclosure () -> Bool, _ message: String)
         await quickViewTests()
         await previewWindowPlacementTests()
         await basicFileActionTests()
+        await test("leaving a directory cancels an in-progress local listing") { dir in
+            for i in 0..<1024 { _ = try file(dir, "entry-\(i)") }
+            let firstBatch = AsyncStream<Void>.makeStream()
+            let resume = AsyncStream<Void>.makeStream()
+            let listing = Task {
+                defer { firstBatch.continuation.finish() }
+                return try await LocalFileSystemService().listDirectory(
+                    at: dir, showHiddenFiles: false, options: DirectoryListingOptions()
+                ) { _ in
+                    firstBatch.continuation.yield(())
+                    for await _ in resume.stream { break }
+                }
+            }
+            var batches = firstBatch.stream.makeAsyncIterator()
+            let reachedFirstBatch = await batches.next() != nil
+            listing.cancel()
+            resume.continuation.finish()
+            try expect(reachedFirstBatch, "no progressive result before the listing completed")
+            do {
+                _ = try await listing.value
+                throw TestFailure.assertion("abandoned directory was read to completion")
+            } catch is CancellationError { }
+        }
         await searchTests()
         await searchFilterTests()
         await spotlightSearchTests()

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct FileTableView: View {
@@ -8,6 +9,7 @@ struct FileTableView: View {
     @Binding var renameItem: FileItem?
     @Binding var renameText: String
     @Binding var itemsPendingTrash: [FileItem]
+    @State private var tableFocus = FileTableFocusRestoration()
     @State private var isDropTargeted = false
     @State private var folderDropTargetID: FileItem.ID?
 
@@ -15,7 +17,12 @@ struct FileTableView: View {
         ZStack {
             Group {
                 if settings.browserViewMode == .details {
-                    detailsTable
+                    if model.isLoading && model.displayedItems.isEmpty {
+                        // Mount the native table once there are rows to lay out.
+                        Color.clear
+                    } else {
+                        detailsTable.id(model.currentURL)
+                    }
                 } else {
                     FileCollectionView(
                         onRename: { startRename(selection: [$0.id]) },
@@ -88,81 +95,93 @@ struct FileTableView: View {
                 }
             }
         }
+        .onReceive(model.$currentURL.dropFirst()) { _ in
+            tableFocus.rememberFirstResponder()
+        }
         .onChange(of: settings.browserGrouping, initial: true) { _, grouping in
             model.groupingMode = grouping
         }
     }
 
     private var detailsTable: some View {
-            // Column customization gives the header the native right-click
-            // menu for showing and hiding columns (as in Finder), plus
-            // drag-to-reorder and remembered widths. Every column is declared
-            // here; visibility comes from the customization, which AppSettings
-            // keeps in sync with the toolbar column chooser.
-            Table(of: FileItem.self, selection: Binding(
-                get: { model.selectedItemIDs },
-                set: { model.selectedItemIDs = $0 }
-            ), sortOrder: $model.sortOrder, columnCustomization: $settings.columnCustomization) {
-                TableColumn("名称", value: \.name) { item in
-                    nameCell(for: item)
-                }
-                .width(min: 220, ideal: 320)
-                .customizationID(FileColumn.name.id)
-                // Like Finder, Name is always shown and cannot be hidden.
-                .disabledCustomizationBehavior(.visibility)
+        let selection = Binding(
+            get: { model.selectedItemIDs },
+            set: { if $0 != model.selectedItemIDs { model.selectedItemIDs = $0 } }
+        )
+        let sort = Binding(
+            get: { model.sortOrder },
+            set: { if $0 != model.sortOrder { model.sortOrder = $0 } }
+        )
+        let columns = Binding(
+            get: { settings.columnCustomization },
+            set: { if $0 != settings.columnCustomization { settings.columnCustomization = $0 } }
+        )
+        return Table(of: FileItem.self, selection: selection, sortOrder: sort, columnCustomization: columns) {
+            TableColumn("名称", value: \.name) { item in
+                nameCell(for: item)
+            }
+            .width(min: 220, ideal: 320)
+            .customizationID(FileColumn.name.id)
+            // Like Finder, Name is always shown and cannot be hidden.
+            .disabledCustomizationBehavior(.visibility)
 
-                TableColumn("类型", value: \.displayKind) { item in
-                    columnText(item.displayKind, for: item)
-                }
-                .width(min: 120, ideal: 170)
-                .customizationID(FileColumn.kind.id)
+            TableColumn("类型", value: \.displayKind) { item in
+                columnText(item.displayKind, for: item)
+            }
+            .width(min: 120, ideal: 170)
+            .customizationID(FileColumn.kind.id)
 
-                TableColumn("大小", value: \.sortSize) { item in
-                    columnText(item.displaySize, for: item, monospacedDigit: true)
-                }
-                .width(min: 80, ideal: 110)
-                .customizationID(FileColumn.size.id)
+            TableColumn("大小", value: \.sortSize) { item in
+                columnText(item.displaySize, for: item, monospacedDigit: true)
+            }
+            .width(min: 80, ideal: 110)
+            .customizationID(FileColumn.size.id)
 
-                TableColumn("修改日期", value: \.sortModifiedAt) { item in
-                    columnText(item.displayModified, for: item)
-                }
-                .width(min: 150, ideal: 180)
-                .customizationID(FileColumn.dateModified.id)
+            TableColumn("修改日期", value: \.sortModifiedAt) { item in
+                columnText(item.displayModified, for: item)
+            }
+            .width(min: 150, ideal: 180)
+            .customizationID(FileColumn.dateModified.id)
 
-                TableColumn("创建日期", value: \.sortCreatedAt) { item in
-                    columnText(item.displayCreated, for: item)
-                }
-                .width(min: 150, ideal: 180)
-                .customizationID(FileColumn.dateCreated.id)
+            TableColumn("创建日期", value: \.sortCreatedAt) { item in
+                columnText(item.displayCreated, for: item)
+            }
+            .width(min: 150, ideal: 180)
+            .customizationID(FileColumn.dateCreated.id)
 
-                TableColumn("拍摄日期", value: \.sortDateTaken) { item in
-                    columnText(item.displayDateTaken, for: item)
-                }
-                .width(min: 150, ideal: 180)
-                .customizationID(FileColumn.dateTaken.id)
+            TableColumn("拍摄日期", value: \.sortDateTaken) { item in
+                columnText(item.displayDateTaken, for: item)
+            }
+            .width(min: 150, ideal: 180)
+            .customizationID(FileColumn.dateTaken.id)
 
-                TableColumn("所有者", value: \.sortOwner) { item in
-                    columnText(item.displayOwner, for: item)
-                }
-                .width(min: 100, ideal: 140)
-                .customizationID(FileColumn.owner.id)
-            } rows: {
-                ForEach(model.displaySections) { section in
-                    if model.groupingMode == .none {
+            TableColumn("所有者", value: \.sortOwner) { item in
+                columnText(item.displayOwner, for: item)
+            }
+            .width(min: 100, ideal: 140)
+            .customizationID(FileColumn.owner.id)
+        } rows: {
+            ForEach(model.displaySections) { section in
+                if model.groupingMode == .none {
+                    ForEach(section.items) { TableRow($0) }
+                } else {
+                    Section(section.title) {
                         ForEach(section.items) { TableRow($0) }
-                    } else {
-                        Section(section.title) {
-                            ForEach(section.items) { TableRow($0) }
-                        }
                     }
                 }
             }
-            .contextMenu(forSelectionType: FileItem.ID.self) { selection in
-                contextActions(selection)
-            } primaryAction: { selection in
-                model.selectedItemIDs = selection
-                model.openSelected()
-            }
+        }
+        // Changing directories replaces the complete set of rows.
+        .transaction { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+        .contextMenu(forSelectionType: FileItem.ID.self) { selection in
+            contextActions(selection)
+        } primaryAction: { selection in
+            model.selectedItemIDs = selection
+            model.openSelected()
+        }
     }
 
     @ViewBuilder
@@ -492,7 +511,7 @@ struct FileTableView: View {
             isFolderTarget ? Color.accentColor.opacity(0.18) : Color.clear,
             in: RoundedRectangle(cornerRadius: 4)
         )
-        .overlay { rowClickTarget(for: item) }
+        .overlay { rowClickTarget(for: item, tracksTableFocus: true) }
         .dropDestination(for: URL.self) { urls, _ in
             guard let dest = item.navigationURL else { return false }
             model.moveItems(urlsExpandingSelection(urls), to: dest)
@@ -513,8 +532,14 @@ struct FileTableView: View {
         return droppedStd.isDisjoint(with: selectedStd) ? droppedURLs : selectedURLs
     }
 
-    private func rowClickTarget(for item: FileItem) -> some View {
-        TableCellClickTarget(
+    private func rowClickTarget(for item: FileItem, tracksTableFocus: Bool = false) -> TableCellClickTarget {
+        let attach: ((NSTableView) -> Void)?
+        if tracksTableFocus {
+            attach = { table in tableFocus.attach(table) }
+        } else {
+            attach = nil
+        }
+        return TableCellClickTarget(
             onSelect: { mode in
                 model.select(item, mode: mode)
             },
@@ -527,7 +552,8 @@ struct FileTableView: View {
                 startRename(selection: [item.id])
             },
             isSelected: model.selectedItemIDs.contains(item.id),
-            dragURLs: { dragURLs(for: item) }
+            dragURLs: { dragURLs(for: item) },
+            onAttachToTable: attach
         )
     }
 
@@ -535,7 +561,7 @@ struct FileTableView: View {
     /// selection carries the whole selection, matching Finder's behavior.
     private func dragURLs(for item: FileItem) -> [URL] {
         guard item.url.isFileURL else { return [] }
-        guard model.selectedItemIDs.contains(item.id) else { return [item.url] }
+        guard model.selectedItemIDs.count > 1, model.selectedItemIDs.contains(item.id) else { return [item.url] }
         let selected = model.displayedItems
             .filter { model.selectedItemIDs.contains($0.id) && $0.url.isFileURL }
             .map(\.url)
@@ -549,5 +575,32 @@ struct FileTableView: View {
             .font(monospacedDigit ? .body.monospacedDigit() : .body)
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay { rowClickTarget(for: item) }
+    }
+}
+
+/// Carry keyboard focus across a folder change only when the old file table
+/// owned it. A new text field or sidebar selection made during the read wins.
+@MainActor
+private final class FileTableFocusRestoration {
+    private weak var table: NSTableView?
+    private weak var waitingWindow: NSWindow?
+
+    func rememberFirstResponder() {
+        guard let table, let window = table.window else { return }
+        waitingWindow = window.firstResponder === table ? window : nil
+    }
+
+    func attach(_ newTable: NSTableView) {
+        guard table !== newTable else { return }
+        table = newTable
+        guard let window = waitingWindow, window === newTable.window else { return }
+        DispatchQueue.main.async { [weak self, weak newTable, weak window] in
+            guard let self, let newTable, let window, self.table === newTable,
+                  self.waitingWindow === window, newTable.window === window else { return }
+            self.waitingWindow = nil
+            if window.firstResponder === window || window.firstResponder == nil {
+                window.makeFirstResponder(newTable)
+            }
+        }
     }
 }

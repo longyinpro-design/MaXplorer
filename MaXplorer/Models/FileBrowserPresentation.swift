@@ -83,7 +83,8 @@ nonisolated enum FileBrowserPresentation {
 
     /// Selection and keyboard navigation must use this same order as the visible sections.
     static func flattenedItems(in sections: [FilePresentationSection]) -> [FileItem] {
-        sections.flatMap(\.items)
+        if sections.count == 1 { return sections[0].items }
+        return sections.flatMap(\.items)
     }
 
     static func selectionRange(from anchor: URL, to target: URL, in sections: [FilePresentationSection]) -> [FileItem] {
