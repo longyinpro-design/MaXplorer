@@ -18,8 +18,9 @@ struct DirectoryTreeView: View {
     }
 
     var body: some View {
+        let selectedID = selectedURL.map(DirectoryTreeService.normalized)
         ForEach(tree.roots) { root in
-            DirectoryTreeRow(tree: tree, node: root, selectedURL: selectedURL,
+            DirectoryTreeRow(tree: tree, node: root, selectedURL: selectedID,
                              showHiddenFiles: showHiddenFiles, onNavigate: onNavigate,
                              onOpenInNewTab: onOpenInNewTab, onDrop: onDrop)
         }
@@ -80,7 +81,7 @@ private struct DirectoryTreeRow: View {
                 .padding(.vertical, 2)
                 .contentShape(Rectangle())
                 .background {
-                    if selectedURL.map({ DirectoryTreeService.normalized($0) == node.id }) == true {
+                    if selectedURL == node.id {
                         RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.18))
                     }
                 }
@@ -88,7 +89,7 @@ private struct DirectoryTreeRow: View {
         .buttonStyle(.plain)
         .help(node.id.path)
         .accessibilityLabel(node.name)
-        .accessibilityValue(selectedURL.map({ DirectoryTreeService.normalized($0) == node.id }) == true ? "当前文件夹" : "")
+        .accessibilityValue(selectedURL == node.id ? "当前文件夹" : "")
         .contextMenu {
             Button("在新标签页打开") { onOpenInNewTab(node.id) }
             if node.isExpandable && tree.isExpanded(node.id) {

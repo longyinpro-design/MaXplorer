@@ -42,6 +42,32 @@ struct MaXplorerApp: App {
         }
         .defaultSize(width: 1180, height: 720)
         .commands {
+            BrowserCommands(tabs: tabs, settings: settings, model: model)
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(tabs)
+                .environmentObject(settings)
+                .environment(\.appColorTheme, settings.colorTheme)
+                .preferredColorScheme(settings.preferredColorScheme)
+                .tint(settings.colorTheme.tintColor)
+                .background(WindowAppearanceBridge(
+                    colorScheme: settings.preferredColorScheme,
+                    colorTheme: settings.colorTheme
+                ))
+        }
+    }
+}
+
+private extension MaXplorerApp {
+    struct BrowserCommands: Commands {
+        @ObservedObject var tabs: BrowserTabsViewModel
+        @ObservedObject var settings: AppSettings
+        // Selection changes update commands without invalidating the entire scene.
+        @ObservedObject var model: FileBrowserViewModel
+
+        var body: some Commands {
             CommandGroup(replacing: .undoRedo) {
                 Button(model.undoActionTitle.map { "撤销\($0)" } ?? "撤销") {
                     Task { await model.undoLastOperation() }
@@ -376,29 +402,16 @@ struct MaXplorerApp: App {
             }
         }
 
-        Settings {
-            SettingsView()
-                .environmentObject(tabs)
-                .environmentObject(settings)
-                .environment(\.appColorTheme, settings.colorTheme)
-                .preferredColorScheme(settings.preferredColorScheme)
-                .tint(settings.colorTheme.tintColor)
-                .background(WindowAppearanceBridge(
-                    colorScheme: settings.preferredColorScheme,
-                    colorTheme: settings.colorTheme
-                ))
-        }
-    }
-
-    private var focusedTerminal: TerminalView? {
-        var responder = NSApp.keyWindow?.firstResponder
-        while let current = responder {
-            if let terminal = current as? TerminalView {
-                return terminal
+        private var focusedTerminal: TerminalView? {
+            var responder = NSApp.keyWindow?.firstResponder
+            while let current = responder {
+                if let terminal = current as? TerminalView {
+                    return terminal
+                }
+                responder = current.nextResponder
             }
-            responder = current.nextResponder
+            return nil
         }
-        return nil
     }
 }
 

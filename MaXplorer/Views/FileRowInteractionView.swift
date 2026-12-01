@@ -7,6 +7,7 @@ class TableCellClickTargetNSView: NSView {
     var isSelected = false
     var dragURLs: () -> [URL] = { [] }
     var onFocus: () -> Void = {}
+    var onAttachToTable: ((NSTableView) -> Void)?
 
     private var longPressTimer: Timer?
     private var mouseDownEvent: NSEvent?
@@ -16,6 +17,22 @@ class TableCellClickTargetNSView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    private var enclosingTable: NSTableView? {
+        var ancestor = superview
+        while let view = ancestor {
+            if let table = view as? NSTableView { return table }
+            ancestor = view.superview
+        }
+        return nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, let onAttachToTable, let table = enclosingTable {
+            onAttachToTable(table)
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard !isDragSessionActive else { return }
         mouseDownEvent = event
@@ -23,14 +40,7 @@ class TableCellClickTargetNSView: NSView {
         // This overlay handles selection itself, so native table mouseDown never
         // gets a chance to transfer focus away from a text field or terminal.
         onFocus()
-        var ancestor = superview
-        while let view = ancestor {
-            if let table = view as? NSTableView {
-                window?.makeFirstResponder(table)
-                break
-            }
-            ancestor = view.superview
-        }
+        if let table = enclosingTable { window?.makeFirstResponder(table) }
 
         if event.modifierFlags.contains(.shift) {
             onSelect(.range)

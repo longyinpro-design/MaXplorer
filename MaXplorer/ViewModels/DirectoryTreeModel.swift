@@ -52,8 +52,10 @@ nonisolated struct DirectoryTreeState: Sendable {
         let key = DirectoryTreeService.normalized(url)
         guard node(for: key)?.isExpandable == true else { return }
         var state = states[key] ?? DirectoryTreeState()
-        state.isExpanded = expanded
-        states[key] = state
+        if state.isExpanded != expanded {
+            state.isExpanded = expanded
+            states[key] = state
+        }
         if !expanded {
             revealGeneration = UUID()
             // Cancel descendants too: an offscreen slow mount must not keep publishing changes.

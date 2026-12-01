@@ -467,13 +467,12 @@ private struct BrowserTabStrip: View {
                             }
                         )
                         .contextMenu {
-                            Button("粘贴") {
+                            TabPasteButton(model: tab.model) {
                                 tabs.pasteItems(
                                     to: tab.id,
                                     maximumConcurrentCopies: settings.maximumConcurrentCopiedFiles
                                 )
                             }
-                            .disabled(!tabs.canPasteItems(to: tab.id))
 
                             Divider()
 
@@ -536,6 +535,16 @@ private struct AddTabButton: View {
         .animation(.easeOut(duration: 0.12), value: isHovering)
         .onHover { isHovering = $0 }
         .modernTooltip(isEnabled ? "新建标签页（⌘T）" : "已达到标签页数量上限")
+    }
+}
+
+private struct TabPasteButton: View {
+    @ObservedObject var model: FileBrowserViewModel
+    let paste: () -> Void
+
+    var body: some View {
+        Button("粘贴", action: paste)
+            .disabled(!model.canPasteItems)
     }
 }
 
@@ -2173,6 +2182,7 @@ struct TableCellClickTarget: NSViewRepresentable {
     var isSelected = false
     var dragURLs: () -> [URL] = { [] }
     var onFocus: () -> Void = {}
+    var onAttachToTable: ((NSTableView) -> Void)?
 
     func makeNSView(context: Context) -> TableCellClickTargetNSView {
         let view = TableCellClickTargetNSView()
@@ -2182,6 +2192,7 @@ struct TableCellClickTarget: NSViewRepresentable {
         view.isSelected = isSelected
         view.dragURLs = dragURLs
         view.onFocus = onFocus
+        view.onAttachToTable = onAttachToTable
         return view
     }
 
@@ -2192,6 +2203,7 @@ struct TableCellClickTarget: NSViewRepresentable {
         nsView.isSelected = isSelected
         nsView.dragURLs = dragURLs
         nsView.onFocus = onFocus
+        nsView.onAttachToTable = onAttachToTable
     }
 }
 

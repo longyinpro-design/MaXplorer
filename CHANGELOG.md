@@ -1,5 +1,9 @@
 # Change Log
 
+## 2026-12-01 — v1.14
+
+- 加快进入文件夹与返回上级目录的列表显示，切换后可直接用方向键选择文件。
+
 ## 2026-10-28 — v1.13
 
 - Show mounted volumes in the directory tree again: macOS marks /Volumes hidden, so the tree skipped it and could never expand to a folder on an external disk. Selecting a drive in the sidebar now reveals that drive in the tree.

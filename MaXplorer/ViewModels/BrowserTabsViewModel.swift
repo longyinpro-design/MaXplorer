@@ -9,11 +9,7 @@ final class BrowserTabsViewModel: ObservableObject {
     }
 
     @Published private(set) var tabs: [BrowserTab]
-    @Published var selectedTabID: BrowserTab.ID {
-        didSet {
-            observeActiveModel()
-        }
-    }
+    @Published var selectedTabID: BrowserTab.ID
     @Published private(set) var maximumConcurrentTabs: Int
     @Published var showHiddenFiles = false {
         didSet { for tab in tabs { tab.model.showHiddenFiles = showHiddenFiles } }
@@ -22,13 +18,6 @@ final class BrowserTabsViewModel: ObservableObject {
         didSet { for tab in tabs { tab.model.showAliases = showAliases } }
     }
 
-    // Forwards the active tab's model changes so that anything observing this
-    // object (notably the App scene's `.commands`, which cannot observe the
-    // per-tab model directly) re-evaluates when selection or contents change.
-    // Without this, menu items whose `.disabled` state depends on the model
-    // stay stuck at their launch-time value and their keyboard shortcuts never
-    // fire once enabled.
-    private var activeModelObservation: AnyCancellable?
     private var listingOptions = DirectoryListingOptions(columns: FileColumn.defaultVisible)
     private let fileClipboard: FileClipboard
     private let favoritesStore: FavoritesStore
@@ -53,14 +42,7 @@ final class BrowserTabsViewModel: ObservableObject {
         self.tabs = [initialTab]
         self.selectedTabID = initialTab.id
         self.maximumConcurrentTabs = Self.clampedTabLimit(maximumConcurrentTabs)
-        observeActiveModel()
         initialTab.model.scanForRecoveryResidues()
-    }
-
-    private func observeActiveModel() {
-        activeModelObservation = activeModel.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.objectWillChange.send() }
-        }
     }
 
     var activeTab: BrowserTab {
